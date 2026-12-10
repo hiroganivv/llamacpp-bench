@@ -1,0 +1,161 @@
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      quant:
+        description: 'GGUF 量化版本'
+        required: true
+        type: choice
+        default: 'Q4_K_M'
+        options: ['Q4_K_M', 'Q5_K_M', 'Q6_K', 'IQ4_XS', 'IQ3_M']
+      threads:
+        description: '线程数（runner 是 4 vCPU，设 4 最稳）'
+        required: true
+        default: '4'
+      llama_tag:
+        description: 'llama.cpp release tag'
+        required: true
+        default: 'b13141'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      LLAMA_TAG: ${{ inputs.llama_tag }}
+      QUANT: ${{ inputs.quant }}
+      THREADS: ${{ inputs.threads }}
+      MODEL_REPO: mradermacher/aiXcompact-4B-i1-GGUF
+
+    steps:
+      - name: Runner 硬件信息
+        run: |
+          set -uo pipefail
+          echo "=== CPU ==="
+          lscpu | grep -iE "model name|^cpu\(s\)|thread|core|socket" | head -8
+          echo "=== 内存 ==="
+          free -h
+          echo "=== 磁盘 ==="
+          df -h / | tail -1
+
+      - name: 清理磁盘
+        run: |
+          set -uo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: 下载 llama.cpp
+        run: |
+          set -euo pipefail
+          URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          echo "下载: $URL"
+          curl -fSL --retry 3 --retry-delay 5 -o /tmp/llama.tar.gz "$URL"
+          mkdir -p /tmp/llama
+          tar -xzf /tmp/llama.tar.gz -C /tmp/llama
+          LLAMA_DIR=$(find /tmp/llama -maxdepth 1 -mindepth 1 -type d | head -1)
+          echo "LLAMA_DIR=$LLAMA_DIR" >> "$GITHUB_ENV"
+          echo "解压目录: $LLAMA_DIR"
+          ls "$LLAMA_DIR" | grep -E '^llama-(bench|cli|server)$' || true
+          "$LLAMA_DIR/llama-bench" --version 2>&1 | head -3 || true
+
+      - name: 下载模型
+        run: |
+          set -euo pipefail
+          FILE="aiXcompact-4B.i1-${QUANT}.gguf"
+          URL="https://huggingface.co/${MODEL_REPO}/resolve/main/${FILE}"
+          echo "下载: $FILE"
+          START=$(date +%s)
+          curl -fSL --retry 3 --retry-delay 5 -o /tmp/model.gguf "$URL"
+          END=$(date +%s)
+          SIZE=$(stat -c%s /tmp/model.gguf)
+          ELAPSED=$((END-START+1))
+          echo "大小: $((SIZE/1048576)) MB"
+          echo "耗时: ${ELAPSED}s"
+          echo "均速: $((SIZE/1048576/ELAPSED)) MB/s"
+          echo "MODEL_MB=$((SIZE/1048576))" >> "$GITHUB_ENV"
+
+      - name: llama-bench 纯算力
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$LLAMA_DIR"
+          echo "=== pp512 / tg128，重复 3 次 ==="
+          "$LLAMA_DIR/llama-bench" -m /tmp/model.gguf \
+            -t "$THREADS" -p 512 -n 128 -r 3 -fa 1 -o md 2>&1 | tee /tmp/bench.md
+          echo "---"
+          cat /tmp/bench.md
+
+      - name: llama-cli 真实压缩任务
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$LLAMA_DIR"
+          {
+            echo "You are a context compaction engine for a coding agent. Compress the transcript below into a compact summary."
+            echo "Keep: decisions made, files touched, errors encountered, and the exact next step."
+            echo "Drop: greetings, restated context, and tool output that led nowhere."
+            echo ""
+            echo "Transcript:"
+            echo "[user] Fix the duplicate key errors in the llm_usage table."
+            echo "[assistant] I checked db/schema.sql: llm_usage.id is BIGSERIAL PRIMARY KEY."
+            echo "[assistant] Ran pg_dump from the remote database, restored into the runner's local PostgreSQL 18."
+            echo "[assistant] After restore, inserts failed with: duplicate key value violates unique constraint llm_usage_pkey (SQLSTATE 23505)."
+            echo "[user] Why does it still fail?"
+            echo "[assistant] Root cause: logical replication copies rows but never advances the subscriber sequence. Remote max(id)=877142 while its sequence sat at 851584, so the restored seed carried a stale sequence and new inserts collided."
+            echo "[assistant] Fixed by adding a DO block after pg_restore that setval()s every serial sequence to max(id)."
+            echo "[user] Verify it works."
+            echo "[assistant] Re-ran the deploy: local PG step succeeded, fallback skipped, and llm_usage max(id) grew from 877142 to 877205, so writes are flowing."
+            echo ""
+            echo "Summary:"
+          } > /tmp/prompt.txt
+          echo "=== 提示词字数 ==="
+          wc -c /tmp/prompt.txt
+          echo "=== 端到端生成（最多 256 tokens）==="
+          START=$(date +%s)
+          if ! "$LLAMA_DIR/llama-cli" -m /tmp/model.gguf -f /tmp/prompt.txt \
+              -n 256 -t "$THREADS" -fa 1 --no-warmup -no-cnv --temp 0.2 \
+              > /tmp/gen.txt 2>/tmp/gen.err; then
+            echo "--- llama-cli 失败，改用单轮兼容参数重试 ---"
+            tail -20 /tmp/gen.err || true
+            "$LLAMA_DIR/llama-cli" -m /tmp/model.gguf -f /tmp/prompt.txt \
+              -n 256 -t "$THREADS" --no-warmup --temp 0.2 \
+              > /tmp/gen.txt 2>/tmp/gen.err || { tail -30 /tmp/gen.err; exit 1; }
+          fi
+          END=$(date +%s)
+          echo "=== 输出 ==="
+          cat /tmp/gen.txt
+          echo "=== 耗时 ==="
+          echo "wall: $((END-START))s"
+          grep -iE "eval time|tokens per second|total time" /tmp/gen.err | tail -5 || true
+
+      - name: 汇总到 job summary
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "## aiXcompact-4B 基准结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 模型 | ${MODEL_REPO} |"
+            echo "| 量化 | ${QUANT} (${MODEL_MB:-?} MB) |"
+            echo "| 线程 | ${THREADS} |"
+            echo "| llama.cpp | ${LLAMA_TAG} |"
+            echo ""
+            echo "### CPU"
+            echo '```'
+            lscpu | grep -iE "model name|^cpu\(s\)|thread|core" | head -5
+            echo '```'
+            echo ""
+            echo "### llama-bench"
+            if [ -f /tmp/bench.md ]; then cat /tmp/bench.md; else echo "（未产出）"; fi
+            echo ""
+            echo "### 端到端生成"
+            echo '```'
+            if [ -f /tmp/gen.err ]; then grep -iE "eval time|tokens per second" /tmp/gen.err | tail -4; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
