@@ -62,7 +62,6 @@ jobs:
           echo "LLAMA_DIR=$LLAMA_DIR" >> "$GITHUB_ENV"
           echo "解压目录: $LLAMA_DIR"
           ls "$LLAMA_DIR" | grep -E '^llama-(bench|cli|server)$' || true
-          "$LLAMA_DIR/llama-bench" --version 2>&1 | head -3 || true
 
       - name: 下载模型
         run: |
@@ -84,15 +83,12 @@ jobs:
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="$LLAMA_DIR"
-          echo "=== pp512 / tg128，重复 3 次 ==="
           "$LLAMA_DIR/llama-bench" -m /tmp/model.gguf \
             -t "$THREADS" -p 512 -n 128 -r 3 -fa 1 -o md 2>&1 | tee /tmp/bench.md
-          echo "---"
-          cat /tmp/bench.md
 
-      - name: llama-cli 真实压缩任务
+      - name: llama-server 端到端（ruoyi-vs 实际调用方式）
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export LD_LIBRARY_PATH="$LLAMA_DIR"
           {
             echo "You are a context compaction engine for a coding agent. Compress the transcript below into a compact summary."
@@ -102,35 +98,52 @@ jobs:
             echo "Transcript:"
             echo "[user] Fix the duplicate key errors in the llm_usage table."
             echo "[assistant] I checked db/schema.sql: llm_usage.id is BIGSERIAL PRIMARY KEY."
-            echo "[assistant] Ran pg_dump from the remote database, restored into the runner's local PostgreSQL 18."
-            echo "[assistant] After restore, inserts failed with: duplicate key value violates unique constraint llm_usage_pkey (SQLSTATE 23505)."
+            echo "[assistant] Ran pg_dump from the remote database, restored into the runner local PostgreSQL 18."
+            echo "[assistant] After restore, inserts failed with duplicate key value violates unique constraint llm_usage_pkey SQLSTATE 23505."
             echo "[user] Why does it still fail?"
-            echo "[assistant] Root cause: logical replication copies rows but never advances the subscriber sequence. Remote max(id)=877142 while its sequence sat at 851584, so the restored seed carried a stale sequence and new inserts collided."
-            echo "[assistant] Fixed by adding a DO block after pg_restore that setval()s every serial sequence to max(id)."
+            echo "[assistant] Root cause: logical replication copies rows but never advances the subscriber sequence. Remote max id 877142 while its sequence sat at 851584, so the restored seed carried a stale sequence and new inserts collided."
+            echo "[assistant] Fixed by adding a DO block after pg_restore that setval every serial sequence to max id."
             echo "[user] Verify it works."
-            echo "[assistant] Re-ran the deploy: local PG step succeeded, fallback skipped, and llm_usage max(id) grew from 877142 to 877205, so writes are flowing."
+            echo "[assistant] Re-ran the deploy: local PG step succeeded, fallback skipped, and llm_usage max id grew from 877142 to 877205, so writes are flowing."
             echo ""
             echo "Summary:"
           } > /tmp/prompt.txt
-          echo "=== 提示词字数 ==="
-          wc -c /tmp/prompt.txt
-          echo "=== 端到端生成（最多 256 tokens）==="
-          START=$(date +%s)
-          if ! "$LLAMA_DIR/llama-cli" -m /tmp/model.gguf -f /tmp/prompt.txt \
-              -n 256 -t "$THREADS" -fa 1 --no-warmup -no-cnv --temp 0.2 \
-              > /tmp/gen.txt 2>/tmp/gen.err; then
-            echo "--- llama-cli 失败，改用单轮兼容参数重试 ---"
-            tail -20 /tmp/gen.err || true
-            "$LLAMA_DIR/llama-cli" -m /tmp/model.gguf -f /tmp/prompt.txt \
-              -n 256 -t "$THREADS" --no-warmup --temp 0.2 \
-              > /tmp/gen.txt 2>/tmp/gen.err || { tail -30 /tmp/gen.err; exit 1; }
-          fi
-          END=$(date +%s)
-          echo "=== 输出 ==="
-          cat /tmp/gen.txt
-          echo "=== 耗时 ==="
-          echo "wall: $((END-START))s"
-          grep -iE "eval time|tokens per second|total time" /tmp/gen.err | tail -5 || true
+          echo "提示词字节数: $(wc -c < /tmp/prompt.txt)"
+          "$LLAMA_DIR/llama-server" -m /tmp/model.gguf \
+            --host 127.0.0.1 --port 8080 \
+            -t "$THREADS" -fa 1 -c 8192 -np 1 --no-webui \
+            > /tmp/server.log 2>&1 &
+          echo "server pid=$!"
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -sf --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1; then READY=1; echo "server ready（第 ${i} 次探测）"; break; fi
+            sleep 2
+          done
+          if [ "$READY" -ne 1 ]; then echo "::error::llama-server 未就绪"; tail -40 /tmp/server.log; exit 1; fi
+
+          jq -n --arg p "$(cat /tmp/prompt.txt 2>/dev/null || echo 'compress this')" \
+            '{messages:[{role:"user",content:$p}],max_tokens:256,temperature:0.2}' > /tmp/req.json
+
+          echo "=== 第一次：默认（thinking 可能开启）==="
+          S=$(date +%s)
+          curl -sS --max-time 300 http://127.0.0.1:8080/v1/chat/completions \
+            -H 'Content-Type: application/json' -d @/tmp/req.json -o /tmp/r1.json
+          E=$(date +%s)
+          echo "wall: $((E-S))s"
+          jq -r '"prompt_tokens=\(.usage.prompt_tokens) completion_tokens=\(.usage.completion_tokens) pp=\(.timings.prompt_per_second|floor) tg=\(.timings.predicted_per_second|floor)"' /tmp/r1.json 2>/dev/null || head -c 400 /tmp/r1.json
+
+          echo "=== 第二次：关闭 thinking ==="
+          jq '. + {chat_template_kwargs:{enable_thinking:false}}' /tmp/req.json > /tmp/req2.json
+          S=$(date +%s)
+          curl -sS --max-time 300 http://127.0.0.1:8080/v1/chat/completions \
+            -H 'Content-Type: application/json' -d @/tmp/req2.json -o /tmp/r2.json
+          E=$(date +%s)
+          echo "wall: $((E-S))s"
+          jq -r '"prompt_tokens=\(.usage.prompt_tokens) completion_tokens=\(.usage.completion_tokens) pp=\(.timings.prompt_per_second|floor) tg=\(.timings.predicted_per_second|floor)"' /tmp/r2.json 2>/dev/null || head -c 400 /tmp/r2.json
+
+          echo "=== 第二次输出内容 ==="
+          jq -r '.choices[0].message.content' /tmp/r2.json 2>/dev/null | head -20
+          kill %1 2>/dev/null || true
 
       - name: 汇总到 job summary
         if: always()
@@ -148,14 +161,9 @@ jobs:
             echo ""
             echo "### CPU"
             echo '```'
-            lscpu | grep -iE "model name|^cpu\(s\)|thread|core" | head -5
+            lscpu | grep -iE "model name|^cpu\(s\)|thread|core" | head -5 || true
             echo '```'
             echo ""
             echo "### llama-bench"
             if [ -f /tmp/bench.md ]; then cat /tmp/bench.md; else echo "（未产出）"; fi
-            echo ""
-            echo "### 端到端生成"
-            echo '```'
-            if [ -f /tmp/gen.err ]; then grep -iE "eval time|tokens per second" /tmp/gen.err | tail -4; fi
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
