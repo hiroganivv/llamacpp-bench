@@ -1,0 +1,54 @@
+name: limit-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      LTAG: b13141
+      MODEL_REPO: mradermacher/aiXcompact-4B-i1-GGUF
+      MODEL_FILE: aiXcompact-4B.i1-Q4_K_M.gguf
+      PORT: '8091'
+
+    steps:
+      - name: 下载
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 -o /tmp/l.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LTAG}/llama-${LTAG}-bin-ubuntu-x64.tar.gz"
+          mkdir -p /tmp/llama && tar -xzf /tmp/l.tar.gz -C /tmp/llama
+          LDIR=$(find /tmp/llama -maxdepth 1 -mindepth 1 -type d | head -1)
+          echo "LDIR=$LDIR" >> "$GITHUB_ENV"
+          curl -fSL --retry 3 -o /tmp/m.gguf \
+            "https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
+
+      - name: context 4096 下发 max_tokens 8192
+        run: |
+          set -uo pipefail
+          export LD_LIBRARY_PATH="$LDIR"
+          nohup "$LDIR/llama-server" -m /tmp/m.gguf --host 127.0.0.1 --port "$PORT" \
+            -a t -t 2 -fa 1 -c 4096 -np 1 --no-webui \
+            --reasoning-budget 0 > /tmp/s.log 2>&1 &
+          for i in $(seq 1 90); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 2; done
+          echo "=== 请求：context=4096, max_tokens=8192 ==="
+          CODE=$(curl -sS --max-time 120 -o /tmp/resp.json -w '%{http_code}' \
+            "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Summarize: the port was taken."}],"max_tokens":8192}')
+          echo "HTTP=$CODE"
+          echo "--- 响应 ---"
+          head -c 500 /tmp/resp.json
+          echo
+          echo "=== 对比：max_tokens=512 ==="
+          CODE2=$(curl -sS --max-time 120 -o /tmp/resp2.json -w '%{http_code}' \
+            "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Summarize: the port was taken."}],"max_tokens":512}')
+          echo "HTTP=$CODE2"
+          jq -r '"finish=\(.choices[0].finish_reason) content=\((.choices[0].message.content // "")[:100])"' /tmp/resp2.json 2>/dev/null || head -c 300 /tmp/resp2.json
