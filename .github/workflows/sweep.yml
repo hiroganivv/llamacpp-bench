@@ -1,0 +1,105 @@
+name: sweep
+
+on:
+  workflow_dispatch:
+    inputs:
+      quants:
+        description: '逗号分隔的量化列表'
+        required: true
+        default: 'IQ2_M,IQ3_M,IQ4_XS,Q4_K_M'
+      thread_list:
+        description: '逗号分隔的线程数'
+        required: true
+        default: '1,2,4,8'
+      llama_tag:
+        description: 'llama.cpp release tag'
+        required: true
+        default: 'b13141'
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      LLAMA_TAG: ${{ inputs.llama_tag }}
+      QUANTS: ${{ inputs.quants }}
+      THREADS: ${{ inputs.thread_list }}
+      MODEL_REPO: mradermacher/aiXcompact-4B-i1-GGUF
+
+    steps:
+      - name: 硬件与磁盘
+        run: |
+          set -uo pipefail
+          lscpu | grep -iE "model name|^cpu\(s\)|thread|core|socket|mhz" | head -8
+          echo "---"
+          free -h | head -2
+          df -h / | tail -1
+
+      - name: 清理磁盘
+        run: |
+          set -uo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: 下载 llama.cpp
+        run: |
+          set -euo pipefail
+          URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          curl -fSL --retry 3 --retry-delay 5 -o /tmp/llama.tar.gz "$URL"
+          mkdir -p /tmp/llama && tar -xzf /tmp/llama.tar.gz -C /tmp/llama
+          LLAMA_DIR=$(find /tmp/llama -maxdepth 1 -mindepth 1 -type d | head -1)
+          echo "LLAMA_DIR=$LLAMA_DIR" >> "$GITHUB_ENV"
+          echo "llama dir: $LLAMA_DIR"
+
+      - name: 下载各量化
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/models
+          IFS=',' read -ra QS <<< "$QUANTS"
+          for q in "${QS[@]}"; do
+            q=$(echo "$q" | tr -d ' ')
+            F="aiXcompact-4B.i1-${q}.gguf"
+            echo "下载 $F"
+            curl -fSL --retry 3 --retry-delay 5 \
+              -o "/tmp/models/${q}.gguf" \
+              "https://huggingface.co/${MODEL_REPO}/resolve/main/${F}"
+            du -h "/tmp/models/${q}.gguf"
+          done
+          df -h / | tail -1
+
+      - name: 矩阵测试（量化 × 线程）
+        run: |
+          set -uo pipefail
+          export LD_LIBRARY_PATH="$LLAMA_DIR"
+          IFS=',' read -ra QS <<< "$QUANTS"
+          ARGS=()
+          for q in "${QS[@]}"; do
+            q=$(echo "$q" | tr -d ' ')
+            ARGS+=(-m "/tmp/models/${q}.gguf")
+          done
+          T=$(echo "$THREADS" | tr -d ' ')
+          echo "线程: $T"
+          "$LLAMA_DIR/llama-bench" "${ARGS[@]}" \
+            -t "$T" -p 512 -n 128 -r 2 -fa 1 -o md 2>&1 | tee /tmp/sweep.md
+
+      - name: 外推（4 核实测 → 目标 80 tok/s 需要多少核）
+        if: always()
+        run: |
+          set -uo pipefail
+          echo "=== tg128 实测值（用于外推）==="
+          grep -E "tg128" /tmp/sweep.md 2>/dev/null | sed -E 's/\|/ /g' | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+$/ && $(i+1) ~ /±/) print $0}' | head -20 || true
+          {
+            echo "## 参数扫描结果"
+            echo ""
+            echo "### CPU"
+            echo '```'
+            lscpu | grep -iE "model name|^cpu\(s\)|thread|core" | head -5 || true
+            echo '```'
+            echo ""
+            if [ -f /tmp/sweep.md ]; then cat /tmp/sweep.md; fi
+          } >> "$GITHUB_STEP_SUMMARY"
