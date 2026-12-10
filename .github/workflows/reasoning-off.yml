@@ -1,0 +1,71 @@
+name: reasoning-off
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LTAG: b13141
+      MODEL_REPO: mradermacher/aiXcompact-4B-i1-GGUF
+      MODEL_FILE: aiXcompact-4B.i1-Q4_K_M.gguf
+      PORT: '8090'
+
+    steps:
+      - name: 硬件
+        run: lscpu | grep -iE "model name|^cpu\(s\)" | head -3
+
+      - name: 下载 llama.cpp 与模型
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 -o /tmp/llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LTAG}/llama-${LTAG}-bin-ubuntu-x64.tar.gz"
+          mkdir -p /tmp/llama && tar -xzf /tmp/llama.tar.gz -C /tmp/llama
+          LDIR=$(find /tmp/llama -maxdepth 1 -mindepth 1 -type d | head -1)
+          echo "LDIR=$LDIR" >> "$GITHUB_ENV"
+          curl -fSL --retry 3 -o /tmp/m.gguf \
+            "https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
+          echo "模型 $(( $(stat -c%s /tmp/m.gguf) / 1048576 )) MB"
+
+      - name: A 组 默认 thinking
+        run: |
+          set -uo pipefail
+          export LD_LIBRARY_PATH="$LDIR"
+          nohup "$LDIR/llama-server" -m /tmp/m.gguf --host 127.0.0.1 --port "$PORT" \
+            -a t -t 2 -fa 1 -c 4096 -np 1 --no-webui > /tmp/a.log 2>&1 &
+          for i in $(seq 1 90); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 2; done
+          S=$(date +%s)
+          curl -sS --max-time 400 "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Summarize in one sentence: the server was down because the port was already taken."}],"max_tokens":256}' \
+            -o /tmp/ra.json
+          E=$(date +%s)
+          echo "wall=$((E-S))s"
+          jq -r '"finish=\(.choices[0].finish_reason) content_len=\((.choices[0].message.content // "")|length) reasoning_len=\((.choices[0].message.reasoning_content // "")|length) completion=\(.usage.completion_tokens) tg=\((.timings.predicted_per_second // 0)|floor)"' /tmp/ra.json
+          jq -r '"content_head=" + ((.choices[0].message.content // "")[:160])' /tmp/ra.json
+          kill %1 2>/dev/null || true
+          sleep 3
+
+      - name: B 组 reasoning-budget 0
+        run: |
+          set -uo pipefail
+          export LD_LIBRARY_PATH="$LDIR"
+          nohup "$LDIR/llama-server" -m /tmp/m.gguf --host 127.0.0.1 --port "$PORT" \
+            -a t -t 2 -fa 1 -c 4096 -np 1 --no-webui \
+            --reasoning-budget 0 > /tmp/b.log 2>&1 &
+          for i in $(seq 1 90); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 2; done
+          S=$(date +%s)
+          curl -sS --max-time 400 "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Summarize in one sentence: the server was down because the port was already taken."}],"max_tokens":256}' \
+            -o /tmp/rb.json
+          E=$(date +%s)
+          echo "wall=$((E-S))s"
+          jq -r '"finish=\(.choices[0].finish_reason) content_len=\((.choices[0].message.content // "")|length) reasoning_len=\((.choices[0].message.reasoning_content // "")|length) completion=\(.usage.completion_tokens) tg=\((.timings.predicted_per_second // 0)|floor)"' /tmp/rb.json
+          jq -r '"content_head=" + ((.choices[0].message.content // "")[:160])' /tmp/rb.json
+          kill %1 2>/dev/null || true
